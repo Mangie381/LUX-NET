@@ -2209,6 +2209,122 @@ async def link_relay(interaction: discord.Interaction, network_code: str,
     if catch_up:
         spawn(backfill_channel(interaction.channel, code, history))
 
+_history_jobs: set = set()
+
+
+def _already_pushed(source_ids: list, channel_id: int) -> set:
+    """Source messages from `channel_id` that already have relayed copies somewhere else."""
+    done = set()
+    try:
+        for i in range(0, len(source_ids), 100):
+            res = (supabase.table("message_mappings").select("root_message_id,channel_id")
+                   .in_("root_message_id", source_ids[i:i + 100]).neq("channel_id", channel_id).execute())
+            done.update(int(r["root_message_id"]) for r in res.data)
+    except Exception as e:
+        logger.warning(f"Could not check which messages were already pushed: {e}")
+    return done
+
+
+async def push_history(channel: discord.TextChannel, limit: int):
+    """Send this channel's own past messages to every other channel linked to it. Returns the number sent
+    (or None if the channel has no links)."""
+    targets = await relay_channels_for(channel)
+    if not targets:
+        return None
+    msgs = []
+    try:
+        async for m in channel.history(limit=min(limit * 4, 2000)):
+            if m.author.bot or m.webhook_id or not m.guild or is_user_banned(m.author.id):
+                continue
+            if m.type not in (discord.MessageType.default, discord.MessageType.reply):
+                continue
+            if not (m.content or m.attachments or m.embeds or m.stickers or getattr(m, "message_snapshots", None)):
+                continue
+            msgs.append(m)
+            if len(msgs) >= limit:
+                break
+    except discord.HTTPException as e:
+        logger.warning(f"Push history could not read #{channel.name}: {e}")
+        return 0
+    msgs.sort(key=lambda m: m.id)
+    done = await asyncio.to_thread(_already_pushed, [m.id for m in msgs], channel.id)
+    fresh = [m for m in msgs if m.id not in done]
+    sent_count = 0
+    for m in fresh:                                      # oldest first so the order is right everywhere
+        try:
+            ts = int(m.created_at.timestamp())
+            p = await build_relay_payload(m, extra_text=f"\n-# \U0001F552 <t:{ts}:f>", targets=targets)
+            sent = await relay_payload(p, targets)
+            if sent:
+                schedule_mapping(m.id, m.channel.id, sent)
+                sent_count += 1
+        except Exception as e:
+            logger.warning(f"Push history skipped message {m.id}: {e}")
+    return sent_count
+
+
+async def _relay_history_job(interaction: discord.Interaction, code_hint: str | None, direction: str, limit: int):
+    channel = interaction.channel
+    lines = []
+    try:
+        if direction in ("push", "both"):
+            n = await push_history(channel, limit)
+            if n is None:
+                lines.append("⚠️ Nothing to send to: no other channel is linked to this one.")
+            else:
+                lines.append(f"\U0001F4E4 Sent {n} earlier message(s) from this channel to the network.")
+        if direction in ("pull", "both"):
+            res = await asyncio.to_thread(
+                lambda: supabase.table("text_relays").select("network_code").eq("channel_id", channel.id).execute())
+            codes = [r["network_code"] for r in res.data]
+            if not codes:
+                lines.append("⚠️ This channel isn't linked to a network yet, so there's nothing to pull.")
+            else:
+                for code in codes:
+                    await backfill_channel(channel, code, limit)
+                lines.append("\U0001F4E5 Pulled the network's recent messages into this channel (see the catch-up notice above).")
+    except Exception as e:
+        logger.error(f"relay-history failed: {e}")
+        lines.append(f"❌ Something went wrong: {e}")
+    try:
+        await interaction.followup.send("\n".join(lines) or "Done.", ephemeral=True)
+    except Exception:
+        pass
+
+
+@bot.tree.command(name="relay-history", description="Send previous messages across the relay (for a channel that was linked after messages were sent).")
+@app_commands.describe(
+    direction="push = send this channel's old messages to the network, pull = bring the network's old messages here, both = do both",
+    amount="How many previous messages to handle")
+@app_commands.choices(direction=[
+    app_commands.Choice(name="push: send this channel's old messages to the network", value="push"),
+    app_commands.Choice(name="pull: bring the network's old messages into this channel", value="pull"),
+    app_commands.Choice(name="both", value="both"),
+])
+async def relay_history(interaction: discord.Interaction, direction: app_commands.Choice[str] = None,
+                        amount: app_commands.Range[int, 1, RELAY_BACKFILL_MAX] = RELAY_BACKFILL_DEFAULT):
+    if not _need_manage_channels(interaction):
+        await interaction.response.send_message("❌ You need **Manage Channels** permission.", ephemeral=True)
+        return
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("❌ Run this in a text channel.", ephemeral=True)
+        return
+    if interaction.channel.id in _history_jobs or interaction.channel.id in _backfilling:
+        await interaction.response.send_message("⏳ A history transfer is already running for this channel.", ephemeral=True)
+        return
+    mode = direction.value if direction else "push"
+    await interaction.response.send_message(
+        f"\U0001F4DC Working on the last {amount} message(s) ({mode}). Messages that were already relayed are skipped. "
+        "This can take a while for big batches.", ephemeral=True)
+    _history_jobs.add(interaction.channel.id)
+    async def run():
+        try:
+            await _relay_history_job(interaction, None, mode, amount)
+        finally:
+            _history_jobs.discard(interaction.channel.id)
+    spawn(run())
+
+
 @bot.tree.command(name="unlink-relay", description="Unlink this text channel from its active relay network.")
 async def unlink_relay(interaction: discord.Interaction):
     channel_id = interaction.channel.id
